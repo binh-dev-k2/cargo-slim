@@ -197,6 +197,9 @@ fn track_and_spawn_janitor(args: &[OsString]) -> anyhow::Result<()> {
     let Some(target_dir) = find_outer_target_dir(&candidate) else {
         return Ok(());
     };
+    if is_ephemeral_cargo_install_dir(&target_dir) {
+        return Ok(());
+    }
 
     let paths = AppPaths::resolve()?;
     let stamp_name = format!("{}.stamp", fnv1a_hex(&target_dir.to_string_lossy()));
@@ -222,6 +225,17 @@ fn has_crate_name_arg(args: &[OsString]) -> bool {
     args.iter().any(|arg| {
         arg == "--crate-name" || arg.to_str().is_some_and(|s| s.starts_with("--crate-name="))
     })
+}
+
+fn is_ephemeral_cargo_install_dir(target_dir: &Path) -> bool {
+    let is_cargo_install_name = target_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("cargo-install"));
+    let has_cargo_parent = target_dir
+        .parent()
+        .is_some_and(|parent| parent.join("Cargo.toml").is_file());
+    is_cargo_install_name && !has_cargo_parent
 }
 
 #[cfg(windows)]
@@ -581,5 +595,31 @@ mod tests {
             resolve_target_candidate(&os(&["--crate-name", "app"]), Some(env_dir)),
             Some(env_dir.to_path_buf())
         );
+    }
+
+    #[test]
+    fn skips_ephemeral_cargo_install_target_directories() {
+        let dir = tempdir().unwrap();
+
+        // Standard `cargo install` temp build directory (no Cargo.toml in parent).
+        let ephemeral = dir.path().join("cargo-installOMG21p");
+        fs::create_dir_all(&ephemeral).unwrap();
+        assert!(is_ephemeral_cargo_install_dir(&ephemeral));
+
+        // A real crate whose directory name happens to start with `cargo-install` (has Cargo.toml in parent).
+        let real_pkg = dir.path().join("cargo-install-helper");
+        let real_target = real_pkg.join("target");
+        fs::create_dir_all(&real_target).unwrap();
+        fs::write(
+            real_pkg.join("Cargo.toml"),
+            "[package]\nname = \"helper\"\n",
+        )
+        .unwrap();
+        assert!(!is_ephemeral_cargo_install_dir(&real_target));
+
+        // Even a dir literally named `cargo-installfoo` under a Cargo project is not ephemeral.
+        let nested_under_proj = real_pkg.join("cargo-installfoo");
+        fs::create_dir_all(&nested_under_proj).unwrap();
+        assert!(!is_ephemeral_cargo_install_dir(&nested_under_proj));
     }
 }

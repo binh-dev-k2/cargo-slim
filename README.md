@@ -156,6 +156,19 @@ debounce_secs = 5
 
 ---
 
+## Upgrading
+
+```sh
+cargo install cargo-slim
+```
+
+> **Windows note:** `cargo-slim` ignores ephemeral `cargo-install*` build directories automatically so upgrades do not lock `cargo-slim.exe`. If you are upgrading from `0.1.0`/`0.1.1` on Windows, or have `CARGO_TARGET_DIR` set globally during upgrade, disable the wrapper for that single command:
+> ```powershell
+> $env:CARGO_SLIM_DISABLE = "1"; cargo install cargo-slim; Remove-Item Env:CARGO_SLIM_DISABLE
+> ```
+
+---
+
 ## Uninstall
 
 Restore your Cargo configuration and remove all `cargo-slim` state and config files:
