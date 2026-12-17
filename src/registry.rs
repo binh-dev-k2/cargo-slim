@@ -200,14 +200,21 @@ pub fn measure_target_dir(target_dir: &Path) -> TargetMeasurement {
         };
         if meta.is_file() {
             measurement.total_bytes = measurement.total_bytes.saturating_add(meta.len());
+            if let Ok(mtime) = meta.modified()
+                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+            {
+                let secs = dur.as_secs();
+                measurement.max_mtime_secs =
+                    Some(measurement.max_mtime_secs.map_or(secs, |cur| cur.max(secs)));
+            }
         }
-        if let Ok(mtime) = meta.modified()
-            && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
-        {
-            let secs = dur.as_secs();
-            measurement.max_mtime_secs =
-                Some(measurement.max_mtime_secs.map_or(secs, |cur| cur.max(secs)));
-        }
+    }
+    if measurement.max_mtime_secs.is_none()
+        && let Ok(meta) = fs::symlink_metadata(target_dir)
+        && let Ok(mtime) = meta.modified()
+        && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
+    {
+        measurement.max_mtime_secs = Some(dur.as_secs());
     }
     measurement
 }

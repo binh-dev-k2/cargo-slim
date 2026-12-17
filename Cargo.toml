@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
+description = "Automatic global Cargo target directory cache manager and rustc-wrapper"
+keywords = ["cargo", "cache", "cleanup", "target", "gc"]
+categories = ["command-line-utilities", "development-tools::cargo-plugins"]
 
 [lib]
 name = "cargo_slim"

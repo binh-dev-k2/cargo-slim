@@ -203,6 +203,63 @@ fn track_and_spawn_janitor(args: &[OsString]) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+mod win_no_inherit {
+    const STD_INPUT_HANDLE: u32 = (-10_i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11_i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12_i32) as u32;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetHandleInformation(h_object: isize, lpdw_flags: *mut u32) -> i32;
+        fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
+    }
+
+    pub(super) struct StdHandleNoInheritGuard {
+        saved: [(isize, u32); 3],
+    }
+
+    impl StdHandleNoInheritGuard {
+        pub(super) fn new() -> Self {
+            let mut saved = [(0_isize, 0_u32); 3];
+            for (slot, std_id) in
+                saved
+                    .iter_mut()
+                    .zip([STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE])
+            {
+                // SAFETY: Valid Win32 standard handle IDs and stack-local out-parameter.
+                unsafe {
+                    let h = GetStdHandle(std_id);
+                    if h != 0 && h != -1 {
+                        let mut flags = 0_u32;
+                        if GetHandleInformation(h, &mut flags) != 0
+                            && (flags & HANDLE_FLAG_INHERIT) != 0
+                        {
+                            let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                            *slot = (h, flags);
+                        }
+                    }
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for StdHandleNoInheritGuard {
+        fn drop(&mut self) {
+            for &(h, flags) in &self.saved {
+                if h != 0 && h != -1 {
+                    // SAFETY: Restores original HANDLE_FLAG_INHERIT bit on saved standard handles.
+                    unsafe {
+                        let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, flags);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn spawn_detached_janitor(target_dir: &Path) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
@@ -212,12 +269,13 @@ fn spawn_detached_janitor(target_dir: &Path) -> anyhow::Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]
-    {
+    let _no_inherit_guard = {
         use std::os::windows::process::CommandExt;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    }
+        win_no_inherit::StdHandleNoInheritGuard::new()
+    };
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
