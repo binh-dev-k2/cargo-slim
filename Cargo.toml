@@ -10,6 +10,9 @@ keywords = ["cargo", "cache", "cleanup", "target", "gc"]
 categories = ["command-line-utilities", "development-tools::cargo-plugins"]
 exclude = ["docs/", ".github/"]
 
+repository = "https://github.com/binh-dev-k2/cargo-slim"
+homepage = "https://github.com/binh-dev-k2/cargo-slim"
+
 [lib]
 name = "cargo_slim"
 path = "src/lib.rs"
