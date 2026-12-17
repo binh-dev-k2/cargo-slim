@@ -144,14 +144,29 @@ fn render_progress_bar(used: u64, max: u64, width: usize) -> String {
     let pct = if max == 0 {
         if used == 0 { 0.0 } else { 100.0 }
     } else {
-        ((used as f64 / max as f64) * 100.0).min(100.0)
+        (used as f64 / max as f64) * 100.0
     };
     let filled = if max == 0 {
         if used == 0 { 0 } else { width }
     } else {
         let ratio = (used as f64 / max as f64).clamp(0.0, 1.0);
-        (ratio * width as f64).round() as usize
+        ((ratio * width as f64).round() as usize).min(width)
     };
     let empty = width.saturating_sub(filled);
     format!("[{}{}] {:.1}%", "#".repeat(filled), ".".repeat(empty), pct)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_bar_clamps_fill_and_shows_true_over_budget_percentage() {
+        assert_eq!(
+            render_progress_bar(200, 100, 24),
+            "[########################] 200.0%"
+        );
+        assert_eq!(render_progress_bar(50, 100, 10), "[#####.....] 50.0%");
+        assert_eq!(render_progress_bar(0, 0, 4), "[....] 0.0%");
+    }
 }

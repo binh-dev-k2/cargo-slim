@@ -169,7 +169,7 @@ fn apply_ttl_passes(
     now: u64,
     builder: &mut PlanBuilder,
 ) {
-    let effective_ttl = opts.older_than_override.or(cfg.ttl_secs);
+    let effective_ttl = opts.older_than_override.unwrap_or(cfg.ttl_secs);
     for cand in candidates {
         let age = now.saturating_sub(cand.last_used_at);
         if effective_ttl.is_some_and(|ttl| age > ttl) {

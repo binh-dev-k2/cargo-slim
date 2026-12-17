@@ -22,8 +22,7 @@ pub(super) fn run_gc(paths: &AppPaths, args: GcArgs) -> anyhow::Result<()> {
         .older_than
         .as_deref()
         .map(parse_optional_duration_secs)
-        .transpose()?
-        .flatten();
+        .transpose()?;
     let opts = GcOptions {
         max_size_override,
         older_than_override,
@@ -91,10 +90,11 @@ fn action_label(kind: GcActionKind) -> &'static str {
 }
 
 pub(super) fn run_scan(paths: &AppPaths, args: ScanArgs) -> anyhow::Result<()> {
+    let valid_roots = filter_valid_scan_roots(&args.paths)?;
     let cfg = Config::load_or_default(paths)?;
     let now = unix_now_secs();
     let summary = with_registry_lock(paths, |reg| {
-        Ok(scan_roots(&args.paths, args.max_depth, reg, &cfg, now))
+        Ok(scan_roots(&valid_roots, args.max_depth, reg, &cfg, now))
     })?;
     println!(
         "Scanned {} root(s): {} discovered, {} updated ({} total)",
@@ -104,6 +104,24 @@ pub(super) fn run_scan(paths: &AppPaths, args: ScanArgs) -> anyhow::Result<()> {
         format_byte_size(summary.total_bytes_found)
     );
     Ok(())
+}
+
+fn filter_valid_scan_roots(roots: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    let mut valid_roots = Vec::with_capacity(roots.len());
+    for root in roots {
+        if root.is_dir() {
+            valid_roots.push(root.clone());
+        } else {
+            eprintln!(
+                "cargo-slim: warning: skipping scan root {} (not an existing directory)",
+                root.display()
+            );
+        }
+    }
+    if valid_roots.is_empty() {
+        bail!("no valid scan root directories provided");
+    }
+    Ok(valid_roots)
 }
 
 pub(super) fn run_pin(paths: &AppPaths, args: PinArgs, pinned: bool) -> anyhow::Result<()> {

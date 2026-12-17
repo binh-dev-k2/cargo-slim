@@ -1,10 +1,13 @@
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::{Config, is_slim_wrapper_value, read_inner_wrapper_fast};
-use crate::paths::AppPaths;
+use crate::paths::{AppPaths, is_truthy_env_value};
 use crate::registry::with_registry_lock;
 use crate::safety::validate_target_dir;
+
+static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn run_doctor(paths: &AppPaths) -> anyhow::Result<()> {
     let cfg = Config::load_or_default(paths)?;
@@ -82,8 +85,37 @@ fn print_check(ok: bool, name: &str, detail: &str) {
 }
 
 fn check_cargo_wrapper(paths: &AppPaths) -> (bool, String) {
-    let cfg_path = paths.cargo_config_file();
-    let Ok(contents) = fs::read_to_string(&cfg_path) else {
+    let toml_path = paths.cargo_home.join("config.toml");
+    let legacy_path = paths.cargo_home.join("config");
+    let has_toml = toml_path.is_file();
+    let has_legacy = legacy_path.is_file();
+
+    if has_legacy && has_toml {
+        let (_, detail) = inspect_wrapper_in_file(&legacy_path);
+        return (
+            false,
+            format!(
+                "both {} and {} exist (Cargo gives precedence to extensionless 'config'; {detail})",
+                legacy_path.display(),
+                toml_path.display()
+            ),
+        );
+    }
+    if has_legacy {
+        let (_, detail) = inspect_wrapper_in_file(&legacy_path);
+        return (
+            false,
+            format!(
+                "legacy extensionless {} is active (prefer config.toml; {detail})",
+                legacy_path.display()
+            ),
+        );
+    }
+    inspect_wrapper_in_file(&toml_path)
+}
+
+fn inspect_wrapper_in_file(cfg_path: &Path) -> (bool, String) {
+    let Ok(contents) = fs::read_to_string(cfg_path) else {
         return (false, format!("missing {}", cfg_path.display()));
     };
     let Ok(parsed) = contents.parse::<toml::Value>() else {
@@ -141,18 +173,30 @@ fn check_dir_writable(dir: &Path, label: &str) -> (bool, String) {
             format!("{label} ({}) not creatable: {err}", dir.display()),
         );
     }
-    let probe = dir.join(format!(".doctor-probe-{}", std::process::id()));
-    match OpenOptions::new().write(true).create_new(true).open(&probe) {
-        Ok(file) => {
-            drop(file);
-            let _ = fs::remove_file(&probe);
-            (true, format!("{} is writable", dir.display()))
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let probe = dir.join(format!(".doctor-probe-{pid}-{seq}"));
+        match OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(file) => {
+                drop(file);
+                let _ = fs::remove_file(&probe);
+                return (true, format!("{} is writable", dir.display()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return (false, format!("{} not writable: {err}", dir.display())),
         }
-        Err(err) => (false, format!("{} not writable: {err}", dir.display())),
     }
+    (
+        false,
+        format!("{} not writable: exhausted probe filenames", dir.display()),
+    )
 }
 
 fn prune_dead_registry_entries(paths: &AppPaths) -> anyhow::Result<(usize, usize)> {
+    if !paths.registry_file().exists() {
+        return Ok((0, 0));
+    }
     with_registry_lock(paths, |reg| {
         let before = reg.entries.len();
         reg.entries
@@ -163,10 +207,63 @@ fn prune_dead_registry_entries(paths: &AppPaths) -> anyhow::Result<(usize, usize
 }
 
 fn is_disable_env_set() -> bool {
-    std::env::var("CARGO_SLIM_DISABLE").is_ok_and(|val| {
-        matches!(
-            val.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    })
+    std::env::var("CARGO_SLIM_DISABLE").is_ok_and(|val| is_truthy_env_value(&val))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn test_paths(root: &Path) -> AppPaths {
+        AppPaths {
+            config_dir: root.join("config"),
+            state_dir: root.join("state"),
+            cargo_home: root.join("cargo"),
+        }
+    }
+
+    #[test]
+    fn doctor_warns_on_legacy_cargo_config_and_precedence_conflict() {
+        let dir = tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        fs::create_dir_all(&paths.cargo_home).unwrap();
+
+        let legacy = paths.cargo_home.join("config");
+        fs::write(&legacy, "[build]\nrustc-wrapper = \"cargo-slim\"\n").unwrap();
+        let (ok_legacy, msg_legacy) = check_cargo_wrapper(&paths);
+        assert!(!ok_legacy);
+        assert!(msg_legacy.contains("legacy extensionless"));
+
+        let toml = paths.cargo_home.join("config.toml");
+        fs::write(&toml, "[build]\nrustc-wrapper = \"cargo-slim\"\n").unwrap();
+        let (ok_both, msg_both) = check_cargo_wrapper(&paths);
+        assert!(!ok_both);
+        assert!(msg_both.contains("precedence"));
+
+        fs::remove_file(&legacy).unwrap();
+        let (ok_toml, _) = check_cargo_wrapper(&paths);
+        assert!(ok_toml);
+    }
+
+    #[test]
+    fn doctor_probe_tolerates_stale_probe_and_prune_skips_missing_registry() {
+        let dir = tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        fs::create_dir_all(&paths.state_dir).unwrap();
+
+        // Pre-create next probe filename to verify retry succeeds.
+        let next_seq = PROBE_SEQ.load(Ordering::Relaxed);
+        let stale_probe = paths
+            .state_dir
+            .join(format!(".doctor-probe-{}-{next_seq}", std::process::id()));
+        fs::write(&stale_probe, b"").unwrap();
+        let (writable, _) = check_dir_writable(&paths.state_dir, "state_dir");
+        assert!(writable);
+
+        let (pruned, remaining) = prune_dead_registry_entries(&paths).unwrap();
+        assert_eq!((pruned, remaining), (0, 0));
+        assert!(!paths.registry_file().exists());
+        assert!(!paths.registry_lock_file().exists());
+    }
 }

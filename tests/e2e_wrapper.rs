@@ -311,3 +311,108 @@ fn main() {
         Some(dummy_str.as_str())
     );
 }
+
+fn set_file_mtime(path: &Path, secs_ago: u64) {
+    let ts = std::time::SystemTime::now() - Duration::from_secs(secs_ago);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(ts)
+        .unwrap();
+}
+
+#[test]
+fn zero_debounce_triggers_background_janitor_to_enforce_max_size() {
+    let env = TestEnv::new();
+    assert!(env.run_slim(&["init"]).status.success());
+
+    let active_app = create_minimal_crate(&env.root, "active_app", "v1");
+    let first_build = env.run_cargo(&active_app, &["build"], &[]);
+    assert!(
+        first_build.status.success(),
+        "initial cargo build failed: {}",
+        String::from_utf8_lossy(&first_build.stderr)
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || env.gc_log_file().exists()),
+        "expected initial janitor run to write gc.log"
+    );
+    let initial_log_lines = fs::read_to_string(env.gc_log_file())
+        .unwrap()
+        .lines()
+        .count();
+
+    // Immediately configure debounce_secs=0 and tight max_size (stamp is <5s old).
+    for (k, v) in [
+        ("debounce_secs", "0"),
+        ("max_size", "1K"),
+        ("grace_period", "60s"),
+        ("scan_grace", "0s"),
+    ] {
+        let out = env.run_slim(&["config", "set", k, v]);
+        assert!(
+            out.status.success(),
+            "config set {k}={v} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Create an aged second target (2h old, 8 KiB) and register it via scan.
+    let old_proj = env.root.join("aged_app");
+    let old_target = old_proj.join("target");
+    let old_deps = old_target.join("debug").join("deps");
+    fs::create_dir_all(&old_deps).unwrap();
+    fs::write(
+        old_proj.join("Cargo.toml"),
+        "[package]\nname = \"aged_app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let tag_path = old_target.join("CACHEDIR.TAG");
+    fs::write(
+        &tag_path,
+        "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by Cargo.\n",
+    )
+    .unwrap();
+    let rlib_path = old_deps.join("aged.rlib");
+    fs::write(&rlib_path, vec![0xabu8; 8192]).unwrap();
+    set_file_mtime(&tag_path, 7_200);
+    set_file_mtime(&rlib_path, 7_200);
+
+    let old_proj_str = old_proj.to_string_lossy().to_string();
+    let scan_out = env.run_slim(&["scan", &old_proj_str]);
+    assert!(
+        scan_out.status.success(),
+        "scan failed: {}",
+        String::from_utf8_lossy(&scan_out.stderr)
+    );
+    assert!(old_target.exists());
+
+    // Trigger a second real cargo build immediately; debounce_secs=0 must spawn janitor.
+    fs::write(
+        active_app.join("src").join("main.rs"),
+        "fn main() { println!(\"v2\"); }\n",
+    )
+    .unwrap();
+    let second_build = env.run_cargo(&active_app, &["build", "--offline"], &[]);
+    assert!(
+        second_build.status.success(),
+        "second cargo build failed: {}",
+        String::from_utf8_lossy(&second_build.stderr)
+    );
+
+    let evicted = wait_until(Duration::from_secs(15), || {
+        let log_lines = fs::read_to_string(env.gc_log_file())
+            .map(|s| s.lines().count())
+            .unwrap_or(0);
+        !old_target.exists() && log_lines > initial_log_lines
+    });
+    assert!(
+        evicted,
+        "expected background janitor with debounce_secs=0 to evict aged_app/target and append gc.log"
+    );
+    assert!(
+        active_app.join("target").exists(),
+        "active_app target within grace_period should remain intact"
+    );
+}

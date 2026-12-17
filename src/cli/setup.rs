@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
@@ -44,18 +44,23 @@ pub(super) fn run_init(paths: &AppPaths, args: InitArgs) -> anyhow::Result<()> {
     );
 
     if !args.scan.is_empty() {
-        let now = unix_now_secs();
-        let summary = with_registry_lock(paths, |reg| {
-            Ok(scan_roots(&args.scan, DEFAULT_SCAN_DEPTH, reg, &cfg, now))
-        })?;
-        println!(
-            "Scanned {} root(s): {} new, {} updated ({} total)",
-            summary.roots_scanned,
-            summary.discovered_new,
-            summary.updated_existing,
-            format_byte_size(summary.total_bytes_found)
-        );
+        run_init_scan(paths, &cfg, &args.scan)?;
     }
+    Ok(())
+}
+
+fn run_init_scan(paths: &AppPaths, cfg: &Config, scan_dirs: &[PathBuf]) -> anyhow::Result<()> {
+    let now = unix_now_secs();
+    let summary = with_registry_lock(paths, |reg| {
+        Ok(scan_roots(scan_dirs, DEFAULT_SCAN_DEPTH, reg, cfg, now))
+    })?;
+    println!(
+        "Scanned {} root(s): {} new, {} updated ({} total)",
+        summary.roots_scanned,
+        summary.discovered_new,
+        summary.updated_existing,
+        format_byte_size(summary.total_bytes_found)
+    );
     Ok(())
 }
 

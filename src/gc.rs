@@ -15,7 +15,7 @@ mod tests;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GcOptions {
     pub max_size_override: Option<u64>,
-    pub older_than_override: Option<u64>,
+    pub older_than_override: Option<Option<u64>>,
     pub ignore_grace: bool,
     pub ignore_scan_grace: bool,
     pub active_target: Option<PathBuf>,
@@ -118,7 +118,14 @@ fn execute_plan_actions(registry: &mut Registry, actions: &[GcAction]) -> ExecSt
                 }
             }
             Err(SafetyError::TargetLocked) => stats.actions_skipped_locked += 1,
-            Err(_) => {}
+            Err(_) => {
+                if action.target_dir.exists() {
+                    stats.modified_targets.insert(action.target_dir.clone());
+                } else {
+                    stats.deleted_targets.insert(action.target_dir.clone());
+                    registry.entries.remove(&action.target_dir);
+                }
+            }
         }
     }
     stats

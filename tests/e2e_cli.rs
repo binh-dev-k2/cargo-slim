@@ -151,6 +151,16 @@ fn full_cli_lifecycle_init_status_pin_config_doctor_uninstall() {
         serde_json::from_slice(&status_after_doc.stdout).unwrap();
     assert_eq!(json_after_doc["projects"].as_array().unwrap().len(), 1);
 
+    // scan with only missing/invalid roots warns to stderr and exits non-zero.
+    let missing_scan = env.root.join("nonexistent_scan_root");
+    let bad_scan_out = env.run_slim(&["scan", &missing_scan.to_string_lossy()], None);
+    assert!(!bad_scan_out.status.success());
+    let bad_scan_err = String::from_utf8_lossy(&bad_scan_out.stderr);
+    assert!(
+        bad_scan_err.contains("warning: skipping scan root"),
+        "expected warning on stderr, got: {bad_scan_err}"
+    );
+
     // uninstall --purge-state restores Cargo config and removes config/state dirs
     let uninstall_out = env.run_slim(&["uninstall", "--purge-state"], None);
     assert!(

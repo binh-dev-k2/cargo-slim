@@ -2,11 +2,13 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus, Stdio};
+#[cfg(not(unix))]
+use std::process::ExitStatus;
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, SystemTime};
 
-use crate::config::{is_slim_wrapper_value, read_inner_wrapper_fast};
-use crate::paths::{AppPaths, canonical_key, normalize_path};
+use crate::config::{is_slim_wrapper_value, read_debounce_secs_fast, read_inner_wrapper_fast};
+use crate::paths::{AppPaths, canonical_key, is_truthy_env_value, normalize_path};
 use crate::safety::find_outer_target_dir;
 
 const DEFAULT_DEBOUNCE_SECS: u64 = 5;
@@ -197,7 +199,8 @@ fn track_and_spawn_janitor(args: &[OsString]) -> anyhow::Result<()> {
     let paths = AppPaths::resolve()?;
     let stamp_name = format!("{}.stamp", fnv1a_hex(&target_dir.to_string_lossy()));
     let stamp_path = paths.active_dir().join(stamp_name);
-    if should_spawn_janitor(&stamp_path, DEFAULT_DEBOUNCE_SECS) {
+    let debounce_secs = read_debounce_secs_fast(&paths).unwrap_or(DEFAULT_DEBOUNCE_SECS);
+    if should_spawn_janitor(&stamp_path, debounce_secs) {
         spawn_detached_janitor(&target_dir)?;
     }
     Ok(())
@@ -332,23 +335,32 @@ fn exec_wrapped_command(mut cmd: Command, program: &OsStr) -> ExitCode {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let _exec_err = cmd.exec();
+        let err = cmd.exec();
+        eprintln!(
+            "cargo-slim: failed to execute {}: {err}",
+            program.to_string_lossy()
+        );
+        ExitCode::FAILURE
     }
-    cmd.stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    match cmd.status() {
-        Ok(status) => exit_code_from_status(status),
-        Err(err) => {
-            eprintln!(
-                "cargo-slim: failed to execute {}: {err}",
-                program.to_string_lossy()
-            );
-            ExitCode::FAILURE
+    #[cfg(not(unix))]
+    {
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        match cmd.status() {
+            Ok(status) => exit_code_from_status(status),
+            Err(err) => {
+                eprintln!(
+                    "cargo-slim: failed to execute {}: {err}",
+                    program.to_string_lossy()
+                );
+                ExitCode::FAILURE
+            }
         }
     }
 }
 
+#[cfg(not(unix))]
 fn exit_code_from_status(status: ExitStatus) -> ExitCode {
     match status.code() {
         Some(0) => ExitCode::SUCCESS,
@@ -369,8 +381,7 @@ fn env_is_one(name: &str) -> bool {
 }
 
 fn is_truthy_env(name: &str) -> bool {
-    std::env::var_os(name)
-        .is_some_and(|v| v == "1" || v.to_str().is_some_and(|s| s.eq_ignore_ascii_case("true")))
+    std::env::var(name).is_ok_and(|val| is_truthy_env_value(&val))
 }
 
 #[cfg(test)]
@@ -499,5 +510,25 @@ mod tests {
         assert!(is_self_wrapper("/usr/local/bin/custom-slim", Some(exe)));
         assert!(is_self_wrapper("custom-slim", Some(exe)));
         assert!(!is_self_wrapper("sccache", Some(exe)));
+    }
+
+    #[test]
+    fn configured_zero_debounce_spawns_without_waiting() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths {
+            config_dir: dir.path().join("config"),
+            state_dir: dir.path().join("state"),
+            cargo_home: dir.path().join("cargo"),
+        };
+        let mut cfg = crate::config::Config::default();
+        cfg.set_key("debounce_secs", "0").unwrap();
+        cfg.save(&paths).unwrap();
+
+        let debounce = read_debounce_secs_fast(&paths).unwrap();
+        assert_eq!(debounce, 0);
+
+        let stamp = paths.active_dir().join("demo.stamp");
+        assert!(should_spawn_janitor(&stamp, debounce));
+        assert!(should_spawn_janitor(&stamp, debounce));
     }
 }

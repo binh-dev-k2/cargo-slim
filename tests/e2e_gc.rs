@@ -238,6 +238,26 @@ fn gc_dry_run_tiered_lru_locked_skip_pin_exclusion_and_older_than() {
         "locked 10d-old target must be skipped"
     );
 
+    // --older-than off must disable configured TTL so under-budget aged target survives.
+    assert!(
+        env.run_slim(&["config", "set", "ttl", "1d"])
+            .status
+            .success()
+    );
+    let older_off_out = env.run_slim(&[
+        "gc",
+        "--max-size",
+        "1G",
+        "--older-than",
+        "off",
+        "--ignore-grace",
+    ]);
+    assert!(older_off_out.status.success());
+    assert!(
+        target_evict.exists(),
+        "2d-old under-budget target must survive --older-than off even when config ttl=1d"
+    );
+
     // --older-than 1d must remove 2d-old proj_evict whole target, while keeping locked and pinned.
     let older_1d_out = env.run_slim(&["gc", "--older-than", "1d", "--ignore-grace"]);
     assert!(older_1d_out.status.success());

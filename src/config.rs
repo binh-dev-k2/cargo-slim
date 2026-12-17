@@ -1,13 +1,11 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, Table, Value};
 
-use crate::paths::AppPaths;
+use crate::paths::{AppPaths, atomic_write};
 use crate::units::{
     format_byte_size, format_duration_secs, parse_byte_size, parse_optional_duration_secs,
 };
@@ -18,8 +16,6 @@ const DEFAULT_INCREMENTAL_TTL_SECS: u64 = 3 * 86_400;
 const DEFAULT_GRACE_PERIOD_SECS: u64 = 3_600;
 const DEFAULT_SCAN_GRACE_SECS: u64 = 24 * 3_600;
 const DEFAULT_DEBOUNCE_SECS: u64 = 5;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -150,8 +146,12 @@ impl Config {
         };
         let toml_text =
             toml::to_string_pretty(&serialized).context("failed to serialize config.toml")?;
-        atomic_write(&paths.config_file(), &toml_text)?;
-        sync_inner_wrapper_mirror(paths, serialized.inner_wrapper.as_deref())
+        atomic_write(&paths.config_file(), toml_text.as_bytes())?;
+        sync_inner_wrapper_mirror(paths, serialized.inner_wrapper.as_deref())?;
+        atomic_write(
+            &paths.debounce_secs_file(),
+            self.debounce_secs.to_string().as_bytes(),
+        )
     }
 
     pub fn set_key(&mut self, key: &str, value: &str) -> anyhow::Result<()> {
@@ -188,6 +188,11 @@ pub fn read_inner_wrapper_fast(paths: &AppPaths) -> Option<String> {
     }
 }
 
+pub fn read_debounce_secs_fast(paths: &AppPaths) -> Option<u64> {
+    let raw = fs::read_to_string(paths.debounce_secs_file()).ok()?;
+    raw.trim().parse::<u64>().ok()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CargoConfigInitResult {
     pub cargo_config_path: PathBuf,
@@ -219,7 +224,7 @@ pub fn install_cargo_wrapper(
         .map(str::to_owned);
 
     set_preserving_decor(build, "rustc-wrapper", wrapper_value);
-    atomic_write(&cargo_config_path, &doc.to_string())?;
+    atomic_write(&cargo_config_path, doc.to_string().as_bytes())?;
 
     Ok(CargoConfigInitResult {
         cargo_config_path,
@@ -253,7 +258,7 @@ pub fn uninstall_cargo_wrapper(
     } else {
         build.remove("rustc-wrapper");
     }
-    atomic_write(&cargo_config_path, &doc.to_string())?;
+    atomic_write(&cargo_config_path, doc.to_string().as_bytes())?;
     Ok(true)
 }
 
@@ -298,7 +303,7 @@ fn normalize_optional_wrapper(value: Option<&str>) -> Option<String> {
 fn sync_inner_wrapper_mirror(paths: &AppPaths, wrapper: Option<&str>) -> anyhow::Result<()> {
     let mirror = paths.inner_wrapper_file();
     match wrapper {
-        Some(val) => atomic_write(&mirror, val),
+        Some(val) => atomic_write(&mirror, val.as_bytes()),
         None => match fs::remove_file(&mirror) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -326,62 +331,6 @@ fn set_preserving_decor(table: &mut dyn toml_edit::TableLike, key: &str, value: 
     } else {
         table.insert(key, Item::Value(Value::from(value)));
     }
-}
-
-fn atomic_write(path: &Path, contents: &str) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create directory {}", parent.display()))?;
-
-    let (mut file, tmp_path) = create_sibling_temp(parent, path)?;
-    if let Err(err) = file
-        .write_all(contents.as_bytes())
-        .and_then(|()| file.flush())
-    {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err)
-            .with_context(|| format!("failed to write temp file for {}", path.display()));
-    }
-    drop(file);
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err)
-            .with_context(|| format!("failed to rename temp file to {}", path.display()));
-    }
-    Ok(())
-}
-
-fn create_sibling_temp(parent: &Path, target: &Path) -> anyhow::Result<(fs::File, PathBuf)> {
-    let base_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config");
-    let pid = std::process::id();
-    for _ in 0..16 {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{base_name}.tmp.{pid}.{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => return Ok((file, tmp_path)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed to create temp file {}", tmp_path.display()));
-            }
-        }
-    }
-    bail!(
-        "exhausted attempts creating temp file for {}",
-        target.display()
-    )
 }
 
 #[cfg(test)]
@@ -554,5 +503,18 @@ mod tests {
         ));
         assert!(!is_slim_wrapper_value("sccache"));
         assert!(!is_slim_wrapper_value(""));
+    }
+
+    #[test]
+    fn debounce_secs_mirror_persists_zero_for_fast_path() {
+        let dir = tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        assert_eq!(read_debounce_secs_fast(&paths), None);
+
+        let mut cfg = Config::default();
+        cfg.set_key("debounce_secs", "0").unwrap();
+        cfg.save(&paths).unwrap();
+
+        assert_eq!(read_debounce_secs_fast(&paths), Some(0));
     }
 }

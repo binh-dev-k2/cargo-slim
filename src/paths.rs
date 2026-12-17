@@ -1,8 +1,13 @@
 use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use directories::{BaseDirs, ProjectDirs};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn project_dirs() -> anyhow::Result<ProjectDirs> {
     ProjectDirs::from("", "", "cargo-slim")
@@ -79,6 +84,10 @@ impl AppPaths {
         self.state_dir.join("inner_wrapper")
     }
 
+    pub fn debounce_secs_file(&self) -> PathBuf {
+        self.state_dir.join("debounce_secs")
+    }
+
     pub fn active_dir(&self) -> PathBuf {
         self.state_dir.join("active")
     }
@@ -131,6 +140,63 @@ fn normalize_windows_path(path: &Path) -> PathBuf {
 pub fn canonical_key(path: &Path) -> std::io::Result<PathBuf> {
     let canonical = std::fs::canonicalize(path)?;
     Ok(normalize_path(&canonical))
+}
+
+pub fn is_truthy_env_value(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create directory {}", parent.display()))?;
+
+    let (mut file, tmp_path) = create_sibling_temp(parent, path)?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("failed to write temp file for {}", path.display()));
+    }
+    drop(file);
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("failed to rename temp file to {}", path.display()));
+    }
+    Ok(())
+}
+
+fn create_sibling_temp(parent: &Path, target: &Path) -> anyhow::Result<(File, PathBuf)> {
+    let base_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{base_name}.tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((file, tmp_path)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to create temp file {}", tmp_path.display()));
+            }
+        }
+    }
+    bail!(
+        "exhausted attempts creating temp file for {}",
+        target.display()
+    )
 }
 
 #[cfg(test)]
@@ -206,6 +272,10 @@ mod tests {
             paths.inner_wrapper_file(),
             PathBuf::from("/state/inner_wrapper")
         );
+        assert_eq!(
+            paths.debounce_secs_file(),
+            PathBuf::from("/state/debounce_secs")
+        );
         assert_eq!(paths.active_dir(), PathBuf::from("/state/active"));
         assert_eq!(paths.gc_log_file(), PathBuf::from("/state/gc.log"));
     }
@@ -240,5 +310,16 @@ mod tests {
         assert!(!default_resolved.config_dir.as_os_str().is_empty());
         assert!(!default_resolved.state_dir.as_os_str().is_empty());
         assert!(!default_resolved.cargo_home.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn truthy_env_value_parses_expected_literals() {
+        assert!(is_truthy_env_value("1"));
+        assert!(is_truthy_env_value("true"));
+        assert!(is_truthy_env_value(" yes "));
+        assert!(is_truthy_env_value("ON"));
+        assert!(!is_truthy_env_value("0"));
+        assert!(!is_truthy_env_value(""));
+        assert!(!is_truthy_env_value("false"));
     }
 }

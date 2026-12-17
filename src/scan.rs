@@ -6,9 +6,9 @@ use walkdir::WalkDir;
 use crate::config::Config;
 use crate::paths::normalize_path;
 use crate::registry::{Registry, RegistryEntry, measure_target_dir};
-use crate::safety::validate_target_dir;
+use crate::safety::validate_cargo_target_for_scan;
 
-const IGNORED_DIRS: &[&str] = &[".git", "node_modules", ".venv"];
+const IGNORED_DIRS: &[&str] = &["node_modules"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScanSummary {
@@ -62,11 +62,11 @@ fn scan_single_root(
         if !ft.is_dir() {
             continue;
         }
-        if is_ignored_dir(entry.file_name()) {
+        if entry.depth() > 0 && is_ignored_dir(entry.file_name()) {
             it.skip_current_dir();
             continue;
         }
-        if let Ok(canon_target) = validate_target_dir(entry.path()) {
+        if let Some(canon_target) = validate_cargo_target_for_scan(entry.path()) {
             it.skip_current_dir();
             record_discovered_target(canon_target, registry, cfg, now, summary);
         }
@@ -74,7 +74,8 @@ fn scan_single_root(
 }
 
 fn is_ignored_dir(name: &OsStr) -> bool {
-    name.to_str().is_some_and(|s| IGNORED_DIRS.contains(&s))
+    name.to_str()
+        .is_some_and(|s| s.starts_with('.') || IGNORED_DIRS.contains(&s))
 }
 
 fn record_discovered_target(
@@ -366,6 +367,96 @@ mod tests {
         assert_eq!(
             summary.total_bytes_found,
             e1.cached_size_bytes + e2.cached_size_bytes
+        );
+    }
+
+    #[test]
+    fn scan_ignores_non_cargo_cachedir_tag_directories_and_hidden_dirs() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        // Non-Cargo hidden cache with 43-byte Bryan Ford signature only
+        let pytest_cache = ws.join(".pytest_cache");
+        fs::create_dir_all(&pytest_cache).unwrap();
+        fs::write(
+            pytest_cache.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+
+        // Non-Cargo visible directory with generic CACHEDIR.TAG
+        let custom_cache = ws.join("custom_cache");
+        write_cachedir_tag(&custom_cache);
+
+        // Genuine Cargo target #1: real_proj/target/CACHEDIR.TAG
+        let real_proj = ws.join("real_proj");
+        fs::create_dir_all(&real_proj).unwrap();
+        fs::write(real_proj.join("Cargo.toml"), "[package]\nname = \"real\"\n").unwrap();
+        let real_target = real_proj.join("target");
+        write_cachedir_tag(&real_target);
+
+        // Genuine Cargo target #2: custom target dir with .rustc_info.json
+        let real_custom = ws.join("real_custom_dir");
+        fs::create_dir_all(&real_custom).unwrap();
+        fs::write(real_custom.join(".rustc_info.json"), "{}").unwrap();
+
+        let mut registry = Registry::default();
+        let cfg = Config::default();
+        let summary = scan_roots(&[ws], 6, &mut registry, &cfg, 100_000);
+
+        assert_eq!(summary.discovered_new, 2);
+        assert_eq!(registry.entries.len(), 2);
+        assert!(
+            registry
+                .entries
+                .contains_key(&canonical_key(&real_target).unwrap())
+        );
+        assert!(
+            registry
+                .entries
+                .contains_key(&canonical_key(&real_custom).unwrap())
+        );
+        assert!(
+            !registry
+                .entries
+                .contains_key(&canonical_key(&pytest_cache).unwrap())
+        );
+        assert!(
+            !registry
+                .entries
+                .contains_key(&canonical_key(&custom_cache).unwrap())
+        );
+
+        // Depth-0 root with generic CACHEDIR.TAG must NOT be registered as a target,
+        // while a non-target-named dir whose CACHEDIR.TAG mentions Cargo IS registered.
+        let root_with_generic_tag = dir.path().join("generic_root");
+        write_cachedir_tag(&root_with_generic_tag);
+        let cargo_named_tag_dir = root_with_generic_tag.join("cargo_custom_out");
+        fs::create_dir_all(&cargo_named_tag_dir).unwrap();
+        fs::write(
+            cargo_named_tag_dir.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by Cargo.\n",
+        )
+        .unwrap();
+
+        let mut reg2 = Registry::default();
+        let sum2 = scan_roots(
+            std::slice::from_ref(&root_with_generic_tag),
+            6,
+            &mut reg2,
+            &cfg,
+            100_000,
+        );
+        assert_eq!(sum2.discovered_new, 1);
+        assert!(
+            reg2.entries
+                .contains_key(&canonical_key(&cargo_named_tag_dir).unwrap())
+        );
+        assert!(
+            !reg2
+                .entries
+                .contains_key(&canonical_key(&root_with_generic_tag).unwrap())
         );
     }
 }

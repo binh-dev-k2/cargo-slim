@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -61,11 +62,15 @@ impl TargetLocks {
         }
 
         let mut locks = Vec::with_capacity(discovered.len() + 1);
-        locks.push((root_lock.clone(), try_lock_file(&root_lock, true)?));
+        let mut has_root_lock = false;
         for path in discovered {
-            if path != root_lock {
-                locks.push((path.clone(), try_lock_file(&path, false)?));
+            if path == root_lock {
+                has_root_lock = true;
             }
+            locks.push((path.clone(), try_lock_file(&path, false)?));
+        }
+        if !has_root_lock {
+            locks.push((root_lock.clone(), try_lock_file(&root_lock, true)?));
         }
         Ok(Self { locks })
     }
@@ -98,10 +103,22 @@ pub fn validate_target_dir(path: &Path) -> Result<PathBuf, SafetyError> {
     Ok(canon)
 }
 
+pub fn is_probable_cargo_target_for_scan(dir: &Path) -> bool {
+    validate_cargo_target_for_scan(dir).is_some()
+}
+
+pub(crate) fn validate_cargo_target_for_scan(dir: &Path) -> Option<PathBuf> {
+    let canon = validate_target_dir(dir).ok()?;
+    has_cargo_scan_evidence(&canon).then_some(canon)
+}
+
 pub fn find_outer_target_dir(start: &Path) -> Option<PathBuf> {
     let abs = std::path::absolute(start).unwrap_or_else(|_| start.to_path_buf());
     let mut outermost = None;
     for ancestor in abs.ancestors().take(MAX_TARGET_ROLLUP_DEPTH + 1) {
+        if is_rollup_boundary(ancestor) {
+            break;
+        }
         if let Ok(valid) = validate_target_dir(ancestor) {
             outermost = Some(valid);
         }
@@ -169,7 +186,12 @@ pub fn safe_remove_whole_target(target_dir: &Path) -> Result<u64, SafetyError> {
 }
 
 fn check_not_symlink(path: &Path) -> Result<Metadata, SafetyError> {
-    let meta = fs::symlink_metadata(path).map_err(|err| {
+    let check_path: PathBuf = if path.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        path.components().collect()
+    };
+    let meta = fs::symlink_metadata(&check_path).map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
             SafetyError::NotFound
         } else {
@@ -214,6 +236,38 @@ fn is_root_or_home(canon: &Path) -> bool {
 fn has_project_files(dir: &Path) -> bool {
     fs::symlink_metadata(dir.join("Cargo.toml")).is_ok()
         || fs::symlink_metadata(dir.join(".git")).is_ok()
+}
+
+fn is_rollup_boundary(ancestor: &Path) -> bool {
+    if has_project_files(ancestor) {
+        return true;
+    }
+    let check = canonical_key(ancestor).unwrap_or_else(|_| normalize_path(ancestor));
+    is_root_or_home(&check)
+}
+
+fn has_cargo_scan_evidence(dir: &Path) -> bool {
+    is_regular_file(&dir.join(".rustc_info.json"))
+        || is_regular_file(&dir.join(".cargo-lock"))
+        || dir.file_name() == Some(OsStr::new("target"))
+        || dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file())
+        || cachedir_tag_mentions_cargo(&dir.join("CACHEDIR.TAG"))
+}
+
+fn cachedir_tag_mentions_cargo(path: &Path) -> bool {
+    if !has_valid_cachedir_tag(path) {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(4096).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    String::from_utf8_lossy(&buf)
+        .to_ascii_lowercase()
+        .contains("cargo")
 }
 
 fn discover_cargo_locks(
@@ -578,5 +632,79 @@ mod tests {
         assert_eq!(reclaimed, 256);
         assert!(!target.join("a").exists());
         assert!(target.exists());
+    }
+
+    #[test]
+    fn find_outer_target_dir_stops_at_project_boundary() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        write_cachedir_tag(&workspace);
+
+        let proj = workspace.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("Cargo.toml"), "[package]\nname = \"proj\"\n").unwrap();
+
+        let target = proj.join("target");
+        write_cachedir_tag(&target);
+        let deps = target.join("debug").join("deps");
+        fs::create_dir_all(&deps).unwrap();
+
+        let expected = canonical_key(&target).unwrap();
+        assert_eq!(find_outer_target_dir(&deps), Some(expected));
+
+        let sub = proj.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        assert_eq!(find_outer_target_dir(&sub), None);
+    }
+
+    #[test]
+    fn rejects_symlink_with_trailing_separator() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        write_cachedir_tag(&target);
+
+        let link = dir.path().join("target_link");
+        if try_create_dir_symlink(&link, &target) {
+            let with_slash = PathBuf::from(format!("{}/", link.display()));
+            assert!(matches!(
+                validate_target_dir(&with_slash),
+                Err(SafetyError::IsSymlink)
+            ));
+            let with_dot = link.join(".");
+            assert!(matches!(
+                validate_target_dir(&with_dot),
+                Err(SafetyError::IsSymlink)
+            ));
+        }
+    }
+
+    #[test]
+    fn try_acquire_locks_nested_before_creating_root_lock() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        write_cachedir_tag(&target);
+
+        let ra_dir = target.join("rust-analyzer");
+        fs::create_dir_all(&ra_dir).unwrap();
+        let nested_lock = ra_dir.join(".cargo-lock");
+        fs::write(&nested_lock, b"").unwrap();
+
+        let lock_handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&nested_lock)
+            .unwrap();
+        lock_handle.try_lock().unwrap();
+
+        let root_lock = target.join(".cargo-lock");
+        assert!(!root_lock.exists());
+        assert!(matches!(
+            TargetLocks::try_acquire(&target),
+            Err(SafetyError::TargetLocked)
+        ));
+        assert!(
+            !root_lock.exists(),
+            "root .cargo-lock must not be created when nested lock is held"
+        );
     }
 }

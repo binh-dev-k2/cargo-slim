@@ -482,9 +482,9 @@ fn stage2_ttl_and_incremental_ttl_and_dry_run_leaves_disk_untouched() {
     assert_eq!(reg.total_reclaimed_bytes, 0);
     assert_eq!(reg.entries.len(), 2);
 
-    // Override older_than_override = Some(4_000) causes cooling_target (age 5_000) to DeleteWholeTarget too
+    // Override older_than_override = Some(Some(4_000)) causes cooling_target (age 5_000) to DeleteWholeTarget too
     let override_opts = GcOptions {
-        older_than_override: Some(4_000),
+        older_than_override: Some(Some(4_000)),
         dry_run: false,
         ..GcOptions::default()
     };
@@ -551,4 +551,94 @@ fn stage1_and_stage2_do_not_double_count_and_honor_max_size_override() {
     assert_eq!(p2.actions.len(), 1);
     assert_eq!(p2.actions[0].kind, GcActionKind::DeleteIncremental);
     assert_eq!(p2.actions[0].estimated_bytes, 700);
+}
+
+#[test]
+fn older_than_override_some_none_disables_configured_ttl() {
+    let dir = tempdir().unwrap();
+    let now_ts = 10_000_000;
+    let mtime = SystemTime::now() - Duration::from_secs(600);
+
+    let old_target = create_target_dir(dir.path(), "old_under_budget");
+    write_file_with_mtime(
+        &old_target.join("debug").join("deps").join("lib.rlib"),
+        1024,
+        mtime,
+    );
+
+    let mut reg = Registry::default();
+    reg.entries.insert(
+        old_target.clone(),
+        make_entry(old_target.clone(), now_ts - 30 * 86_400),
+    );
+
+    let cfg = Config {
+        max_size_bytes: 100 * 1024 * 1024,
+        ttl_secs: Some(14 * 86_400),
+        incremental_ttl_secs: None,
+        grace_period_secs: 60,
+        ..Config::default()
+    };
+
+    // Without override, 30d-old target exceeds 14d TTL and is planned for deletion.
+    let default_plan = plan_gc(&reg, &cfg, &GcOptions::default(), now_ts);
+    assert_eq!(default_plan.actions.len(), 1);
+
+    // With older_than_override = Some(None) ("off" / "0"), TTL is disabled and target survives.
+    let off_opts = GcOptions {
+        older_than_override: Some(None),
+        ..GcOptions::default()
+    };
+    let off_plan = plan_gc(&reg, &cfg, &off_opts, now_ts);
+    assert!(
+        off_plan.actions.is_empty(),
+        "expected Some(None) to disable cfg.ttl_secs, got: {:?}",
+        off_plan.actions
+    );
+}
+
+#[test]
+fn execute_plan_actions_handles_non_lock_errors_by_refreshing_or_pruning() {
+    let dir = tempdir().unwrap();
+    let existing = create_target_dir(dir.path(), "existing_proj");
+    write_file_with_mtime(
+        &existing.join("debug").join("deps").join("a.rlib"),
+        1024,
+        SystemTime::now() - Duration::from_secs(600),
+    );
+    let vanished = dir.path().join("vanished_proj").join("target");
+
+    let mut reg = Registry::default();
+    let mut e_existing = make_entry(existing.clone(), 100);
+    e_existing.cached_size_bytes = 999_999;
+    reg.entries.insert(existing.clone(), e_existing);
+    reg.entries
+        .insert(vanished.clone(), make_entry(vanished.clone(), 100));
+
+    let actions = vec![
+        GcAction {
+            target_dir: existing.clone(),
+            path: existing.join("nonexistent_subdir"),
+            kind: GcActionKind::DeleteDocOrIde,
+            estimated_bytes: 100,
+            reason: "test missing subdir error".to_owned(),
+        },
+        GcAction {
+            target_dir: vanished.clone(),
+            path: vanished.clone(),
+            kind: GcActionKind::DeleteWholeTarget,
+            estimated_bytes: 100,
+            reason: "test vanished target error".to_owned(),
+        },
+    ];
+
+    let stats = execute_plan_actions(&mut reg, &actions);
+    refresh_surviving_entries(&mut reg, &stats.modified_targets, &stats.deleted_targets);
+
+    let tag_len = VALID_CACHEDIR_TAG.len() as u64;
+    assert_eq!(
+        reg.entries.get(&existing).unwrap().cached_size_bytes,
+        1024 + tag_len
+    );
+    assert!(!reg.entries.contains_key(&vanished));
 }

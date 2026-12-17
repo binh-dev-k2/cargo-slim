@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, bail};
@@ -10,10 +9,9 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::config::Config;
-use crate::paths::{AppPaths, canonical_key, normalize_path};
+use crate::paths::{AppPaths, atomic_write, canonical_key, normalize_path};
 
 const REGISTRY_VERSION: u32 = 1;
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TargetState {
@@ -265,59 +263,6 @@ fn infer_project_root(target_dir: &Path) -> Option<PathBuf> {
     } else {
         None
     }
-}
-
-fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create directory {}", parent.display()))?;
-
-    let (mut file, tmp_path) = create_sibling_temp(parent, path)?;
-    if let Err(err) = file.write_all(contents).and_then(|()| file.flush()) {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err)
-            .with_context(|| format!("failed to write temp file for {}", path.display()));
-    }
-    drop(file);
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err)
-            .with_context(|| format!("failed to rename temp file to {}", path.display()));
-    }
-    Ok(())
-}
-
-fn create_sibling_temp(parent: &Path, target: &Path) -> anyhow::Result<(File, PathBuf)> {
-    let base_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("registry");
-    let pid = std::process::id();
-    for _ in 0..16 {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{base_name}.tmp.{pid}.{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => return Ok((file, tmp_path)),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed to create temp file {}", tmp_path.display()));
-            }
-        }
-    }
-    bail!(
-        "exhausted attempts creating temp file for {}",
-        target.display()
-    )
 }
 
 #[cfg(test)]
