@@ -97,12 +97,11 @@ impl AppPaths {
     }
 
     pub fn cargo_config_file(&self) -> PathBuf {
-        let toml_path = self.cargo_home.join("config.toml");
         let legacy_path = self.cargo_home.join("config");
-        if legacy_path.is_file() && !toml_path.exists() {
+        if legacy_path.is_file() {
             legacy_path
         } else {
-            toml_path
+            self.cargo_home.join("config.toml")
         }
     }
 }
@@ -232,11 +231,10 @@ mod tests {
     }
 
     #[test]
-    fn cargo_config_prefers_legacy_file_when_only_legacy_exists() {
+    fn cargo_config_matches_cargo_precedence_for_legacy_file() {
         let dir = tempdir().unwrap();
         let cargo_home = dir.path().join("cargo");
         fs::create_dir_all(&cargo_home).unwrap();
-        fs::write(cargo_home.join("config"), "").unwrap();
 
         let paths = AppPaths {
             config_dir: dir.path().join("config"),
@@ -244,9 +242,18 @@ mod tests {
             cargo_home: cargo_home.clone(),
         };
 
+        // Neither exists -> defaults to config.toml.
+        assert_eq!(paths.cargo_config_file(), cargo_home.join("config.toml"));
+
+        // Legacy extensionless `config` exists -> Cargo prefers `config` even if `config.toml` also exists.
+        fs::write(cargo_home.join("config"), "").unwrap();
         assert_eq!(paths.cargo_config_file(), cargo_home.join("config"));
 
         fs::write(cargo_home.join("config.toml"), "").unwrap();
+        assert_eq!(paths.cargo_config_file(), cargo_home.join("config"));
+
+        // Once legacy `config` is removed, `config.toml` is used.
+        fs::remove_file(cargo_home.join("config")).unwrap();
         assert_eq!(paths.cargo_config_file(), cargo_home.join("config.toml"));
     }
 

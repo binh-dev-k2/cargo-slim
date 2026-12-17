@@ -226,6 +226,10 @@ mod tests {
             .expect("active target must be recorded");
         assert!(active_entry.last_used_at > 1);
         assert!(
+            active_entry.cached_size_bytes >= 256,
+            "janitor should sync measured cached_size_bytes for surviving targets"
+        );
+        assert!(
             !reg.entries.contains_key(&stale),
             "stale target should be pruned from registry"
         );

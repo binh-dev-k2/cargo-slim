@@ -118,7 +118,7 @@ Configuration lives in `config.toml` inside your OS-standard config directory:
 
 - **Linux:** `~/.config/cargo-slim/config.toml`
 - **macOS:** `~/Library/Application Support/cargo-slim/config.toml`
-- **Windows:** `%APPDATA%\cargo-slim\config.toml`
+- **Windows:** `%APPDATA%\cargo-slim\config\config.toml`
 
 Default settings:
 

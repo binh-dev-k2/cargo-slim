@@ -633,7 +633,13 @@ fn execute_plan_actions_handles_non_lock_errors_by_refreshing_or_pruning() {
     ];
 
     let stats = execute_plan_actions(&mut reg, &actions);
-    refresh_surviving_entries(&mut reg, &stats.modified_targets, &stats.deleted_targets);
+    let measured = std::collections::HashMap::new();
+    refresh_surviving_entries(
+        &mut reg,
+        &measured,
+        &stats.modified_targets,
+        &stats.deleted_targets,
+    );
 
     let tag_len = VALID_CACHEDIR_TAG.len() as u64;
     assert_eq!(

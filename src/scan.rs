@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -26,12 +27,13 @@ pub fn scan_roots(
     now: u64,
 ) -> ScanSummary {
     let mut summary = ScanSummary::default();
+    let mut seen = HashSet::new();
     for root in roots {
         if !root.is_dir() {
             continue;
         }
         summary.roots_scanned += 1;
-        scan_single_root(root, max_depth, registry, cfg, now, &mut summary);
+        scan_single_root(root, max_depth, registry, cfg, now, &mut seen, &mut summary);
     }
     summary
 }
@@ -42,6 +44,7 @@ fn scan_single_root(
     registry: &mut Registry,
     cfg: &Config,
     now: u64,
+    seen: &mut HashSet<PathBuf>,
     summary: &mut ScanSummary,
 ) {
     let mut it = WalkDir::new(root)
@@ -68,7 +71,9 @@ fn scan_single_root(
         }
         if let Some(canon_target) = validate_cargo_target_for_scan(entry.path()) {
             it.skip_current_dir();
-            record_discovered_target(canon_target, registry, cfg, now, summary);
+            if seen.insert(canon_target.clone()) {
+                record_discovered_target(canon_target, registry, cfg, now, summary);
+            }
         }
     }
 }
@@ -457,6 +462,35 @@ mod tests {
             !reg2
                 .entries
                 .contains_key(&canonical_key(&root_with_generic_tag).unwrap())
+        );
+    }
+
+    #[test]
+    fn scan_deduplicates_overlapping_roots_in_summary() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("workspace").join("app");
+        let target = proj.join("target");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+        write_cachedir_tag(&target);
+        fs::write(target.join("artifact.bin"), vec![1u8; 512]).unwrap();
+
+        let mut reg = Registry::default();
+        let cfg = Config::default();
+        let summary = scan_roots(
+            &[dir.path().join("workspace"), proj],
+            6,
+            &mut reg,
+            &cfg,
+            100,
+        );
+        assert_eq!(summary.roots_scanned, 2);
+        assert_eq!(summary.discovered_new, 1);
+        assert_eq!(summary.updated_existing, 0);
+        let key = canonical_key(&target).unwrap();
+        assert_eq!(
+            summary.total_bytes_found,
+            reg.entries[&key].cached_size_bytes
         );
     }
 }

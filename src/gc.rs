@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -62,7 +62,7 @@ pub fn plan_gc(registry: &Registry, cfg: &Config, opts: &GcOptions, now: u64) ->
 }
 
 pub fn execute_gc(registry: &mut Registry, cfg: &Config, opts: &GcOptions, now: u64) -> GcReport {
-    let plan = plan_gc(registry, cfg, opts, now);
+    let (plan, measured_sizes) = planner::build_gc_plan_with_sizes(registry, cfg, opts, now);
     if opts.dry_run {
         return GcReport {
             actions_executed: 0,
@@ -77,7 +77,12 @@ pub fn execute_gc(registry: &mut Registry, cfg: &Config, opts: &GcOptions, now: 
     }
 
     let stats = execute_plan_actions(registry, &plan.actions);
-    refresh_surviving_entries(registry, &stats.modified_targets, &stats.deleted_targets);
+    refresh_surviving_entries(
+        registry,
+        &measured_sizes,
+        &stats.modified_targets,
+        &stats.deleted_targets,
+    );
     registry.total_reclaimed_bytes = registry
         .total_reclaimed_bytes
         .saturating_add(stats.bytes_reclaimed);
@@ -143,9 +148,18 @@ fn run_action(action: &GcAction) -> Result<u64, SafetyError> {
 
 fn refresh_surviving_entries(
     registry: &mut Registry,
+    measured_sizes: &HashMap<PathBuf, u64>,
     modified_targets: &HashSet<PathBuf>,
     deleted_targets: &HashSet<PathBuf>,
 ) {
+    for (target, &size) in measured_sizes {
+        if !deleted_targets.contains(target)
+            && !modified_targets.contains(target)
+            && let Some(entry) = registry.entries.get_mut(target)
+        {
+            entry.cached_size_bytes = size;
+        }
+    }
     for target in modified_targets {
         if !deleted_targets.contains(target)
             && let Some(entry) = registry.entries.get_mut(target)

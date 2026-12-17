@@ -8,7 +8,7 @@ use crate::cli::{ConfigAction, ConfigArgs, InitArgs, UninstallArgs, unix_now_sec
 use crate::config::{
     Config, install_cargo_wrapper, is_slim_wrapper_value, uninstall_cargo_wrapper,
 };
-use crate::paths::AppPaths;
+use crate::paths::{AppPaths, normalize_path};
 use crate::registry::with_registry_lock;
 use crate::scan::scan_roots;
 use crate::units::{
@@ -86,6 +86,12 @@ fn print_init_summary(
         println!(
             "Warning: 'cargo-slim' was not found on PATH; wrote absolute executable path. \
              Add cargo-slim to PATH and re-run 'cargo-slim init' to make Cargo config portable."
+        );
+    }
+    if paths.cargo_home.join("config").is_file() && paths.cargo_home.join("config.toml").is_file() {
+        println!(
+            "Warning: both 'config' and 'config.toml' exist in {}; Cargo uses extensionless 'config'.",
+            paths.cargo_home.display()
         );
     }
 }
@@ -169,7 +175,8 @@ fn resolve_wrapper_value() -> anyhow::Result<(String, bool)> {
         return Ok(("cargo-slim".to_owned(), false));
     }
     let exe = std::env::current_exe().context("failed to determine current executable path")?;
-    Ok((exe.to_string_lossy().into_owned(), true))
+    let normalized = normalize_path(&exe);
+    Ok((normalized.to_string_lossy().into_owned(), true))
 }
 
 fn remove_dir_if_exists(dir: &Path) -> anyhow::Result<bool> {

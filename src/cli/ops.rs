@@ -43,13 +43,17 @@ pub(super) fn run_gc(paths: &AppPaths, args: GcArgs) -> anyhow::Result<()> {
 
     let report = with_registry_lock(paths, |reg| Ok(execute_gc(reg, &cfg, &opts, now)))?;
     print_plan_actions(&report.plan);
+    let managed_after = report
+        .plan
+        .managed_bytes_before
+        .saturating_sub(report.bytes_reclaimed);
     println!(
         "GC complete: {} executed, {} skipped (locked), reclaimed {}, managed {} -> {}, pinned {}",
         report.actions_executed,
         report.actions_skipped_locked,
         format_byte_size(report.bytes_reclaimed),
         format_byte_size(report.plan.managed_bytes_before),
-        format_byte_size(report.plan.managed_bytes_after_est),
+        format_byte_size(managed_after),
         format_byte_size(report.plan.pinned_bytes),
     );
     Ok(())

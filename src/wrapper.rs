@@ -51,7 +51,10 @@ pub fn classify_argv(argv: &[OsString]) -> DispatchMode {
         cli_args.extend(argv.get(2..).unwrap_or_default().iter().cloned());
         return DispatchMode::Cli(cli_args);
     }
-    if first.to_str().is_some_and(|s| CLI_COMMANDS.contains(&s)) {
+    if first
+        .to_str()
+        .is_some_and(|s| s.starts_with('-') || CLI_COMMANDS.contains(&s))
+    {
         return DispatchMode::Cli(argv.to_vec());
     }
     DispatchMode::Wrapper {
@@ -185,11 +188,10 @@ fn touch_stamp_file(stamp_path: &Path) -> bool {
 }
 
 fn track_and_spawn_janitor(args: &[OsString]) -> anyhow::Result<()> {
-    let candidate = std::env::var_os("CARGO_TARGET_DIR")
+    let env_target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| extract_out_dir(args));
-    let Some(candidate) = candidate else {
+        .map(PathBuf::from);
+    let Some(candidate) = resolve_target_candidate(args, env_target_dir.as_deref()) else {
         return Ok(());
     };
     let Some(target_dir) = find_outer_target_dir(&candidate) else {
@@ -204,6 +206,22 @@ fn track_and_spawn_janitor(args: &[OsString]) -> anyhow::Result<()> {
         spawn_detached_janitor(&target_dir)?;
     }
     Ok(())
+}
+
+fn resolve_target_candidate(args: &[OsString], env_target_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(out_dir) = extract_out_dir(args) {
+        return Some(out_dir);
+    }
+    if has_crate_name_arg(args) {
+        return env_target_dir.map(Path::to_path_buf);
+    }
+    None
+}
+
+fn has_crate_name_arg(args: &[OsString]) -> bool {
+    args.iter().any(|arg| {
+        arg == "--crate-name" || arg.to_str().is_some_and(|s| s.starts_with("--crate-name="))
+    })
 }
 
 #[cfg(windows)]
@@ -415,6 +433,10 @@ mod tests {
             );
         }
         assert_eq!(
+            classify_argv(&os(&["cargo-slim", "--unknown-flag"])),
+            DispatchMode::Cli(os(&["cargo-slim", "--unknown-flag"]))
+        );
+        assert_eq!(
             classify_argv(&os(&[
                 "cargo-slim",
                 "/usr/bin/rustc",
@@ -530,5 +552,34 @@ mod tests {
         let stamp = paths.active_dir().join("demo.stamp");
         assert!(should_spawn_janitor(&stamp, debounce));
         assert!(should_spawn_janitor(&stamp, debounce));
+    }
+
+    #[test]
+    fn target_candidate_prefers_out_dir_and_skips_rustc_probes() {
+        let env_dir = Path::new("/env/shared-target");
+        // --out-dir wins over CARGO_TARGET_DIR (e.g. `cargo build --target-dir /other`).
+        assert_eq!(
+            resolve_target_candidate(
+                &os(&[
+                    "--crate-name",
+                    "app",
+                    "--out-dir",
+                    "/other/target/debug/deps"
+                ]),
+                Some(env_dir)
+            ),
+            Some(PathBuf::from("/other/target/debug/deps"))
+        );
+        // Probe invocations like `rustc -vV` or `--print=cfg` must NOT trigger tracking even when CARGO_TARGET_DIR is set.
+        assert_eq!(resolve_target_candidate(&os(&["-vV"]), Some(env_dir)), None);
+        assert_eq!(
+            resolve_target_candidate(&os(&["--print=cfg"]), Some(env_dir)),
+            None
+        );
+        // Fallback to CARGO_TARGET_DIR works for real crate compilations without --out-dir.
+        assert_eq!(
+            resolve_target_candidate(&os(&["--crate-name", "app"]), Some(env_dir)),
+            Some(env_dir.to_path_buf())
+        );
     }
 }

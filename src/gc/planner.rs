@@ -22,6 +22,7 @@ struct Candidate {
 struct PlanBuilder {
     actions: Vec<GcAction>,
     missing_targets: Vec<PathBuf>,
+    measured_sizes: HashMap<PathBuf, u64>,
     managed_initial: HashMap<PathBuf, u64>,
     whole_deleted: HashSet<PathBuf>,
     managed_bytes_before: u64,
@@ -72,15 +73,16 @@ impl PlanBuilder {
         });
     }
 
-    fn finish(self) -> GcPlan {
+    fn finish(self) -> (GcPlan, HashMap<PathBuf, u64>) {
         let managed_bytes_after_est = self.managed_bytes_remaining();
-        GcPlan {
+        let plan = GcPlan {
             actions: self.actions,
             missing_targets: self.missing_targets,
             managed_bytes_before: self.managed_bytes_before,
             managed_bytes_after_est,
             pinned_bytes: self.pinned_bytes,
-        }
+        };
+        (plan, self.measured_sizes)
     }
 }
 
@@ -90,6 +92,15 @@ pub(crate) fn build_gc_plan(
     opts: &GcOptions,
     now: u64,
 ) -> GcPlan {
+    build_gc_plan_with_sizes(registry, cfg, opts, now).0
+}
+
+pub(crate) fn build_gc_plan_with_sizes(
+    registry: &Registry,
+    cfg: &Config,
+    opts: &GcOptions,
+    now: u64,
+) -> (GcPlan, HashMap<PathBuf, u64>) {
     let mut builder = PlanBuilder::default();
     if cfg.prune_old_incremental_sessions
         && let Some(active) = opts.active_target.as_deref()
@@ -122,6 +133,9 @@ fn collect_candidates(
             continue;
         }
         let total_bytes = measure_target_dir(&entry.target_dir).total_bytes;
+        builder
+            .measured_sizes
+            .insert(entry.target_dir.clone(), total_bytes);
         if entry.pinned {
             builder.pinned_bytes = builder.pinned_bytes.saturating_add(total_bytes);
             continue;

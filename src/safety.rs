@@ -289,7 +289,8 @@ fn discover_cargo_locks(
     };
     for entry in entries {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
+        let ft = entry.file_type()?;
+        if !ft.is_symlink() && ft.is_dir() {
             discover_cargo_locks(&entry.path(), depth + 1, out)?;
         }
     }
